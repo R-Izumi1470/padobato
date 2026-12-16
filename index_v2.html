@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <title>パドバト</title>
+  <style>
+    body { background: #222; display: flex; justify-content: center; margin-top: 40px; }
+    canvas { background: #000; }
+  </style>
+</head>
+<body>
+  <!-- ゲームを描く「キャンバス(画用紙)」 -->
+  <canvas id="game" width="600" height="400"></canvas>
+
+  <script>
+    // ===== ゲームの名前(ここを変えるとメニューとタブの名前が変わる) =====
+    const GAME_TITLE = "パドバト";
+    const VERSION = "ver 2.1";
+    document.title = GAME_TITLE;
+
+    // ===== 準備 =====
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d"); // 絵を描くための道具
+
+    // 今どの画面か: "menu"(難易度選択)/ "playing"(試合中)/ "gameover"(勝敗画面)
+    let gameState = "menu";
+
+    // 何点取ったら勝ちか(4-4からは2点差がつくまで続く)
+    const WIN_SCORE = 5;
+
+    // 難易度ごとのCPUの動く速さ
+    const difficulties = {
+      "1": { name: "かんたん", cpuSpeed: 3 },
+      "2": { name: "ふつう", cpuSpeed: 5 },
+      "3": { name: "むずかしい", cpuSpeed: 7 },
+      "4": { name: "とてもむずかしい", cpuSpeed: 9}
+    };
+    let cpuSpeed = 4;
+    let difficultyName = "";
+    let audioCtx = null;       // 音を鳴らす道具
+    let cpuTargetY = 200;      // CPUが目指す高さ
+    let cpuThinkTimer = 0;     // 動き出すまでの残り時間
+    let lastBallDirection = 0; // 前のフレームのボールの向き
+    const CPU_REACTION = 20;   // 反応の遅れ(60で約1秒)
+
+    // パドル(板)の大きさ
+    const paddleWidth = 10;
+    const paddleHeight = 80;
+
+    // プレイヤー(左)とコンピューター(右)の位置
+    let playerX = 20;
+    let playerY = 160;
+    let cpuY = 160;
+    const PLAYER_MAX_X = 200;  // プレイヤーが前に出られる限界
+    const PLAYER_SPEED = 6;      // キーボードで動く速さ
+    const MOUSE_MAX_SPEED = 10;  // マウスで動くときの最高速度(速すぎると貫通する)
+    let useMouse = false;        // 今マウスで操作しているか
+    let mouseTargetX = 20;       // マウスがある位置(パドルが目指す場所)
+    let mouseTargetY = 160;
+
+    // ボールの位置と速さ
+    const START_SPEED_X = 4;   // 最初の横の速さ
+    const START_SPEED_Y = 3;   // 最初の縦の速さ
+    const MAX_SPEED_X = 8;     // これ以上は速くならない
+    const SPEED_UP = 1.05;     // パドルに当たるたびに1.05倍
+    let ballX = 300;
+    let ballY = 200;
+    let ballSpeedX = START_SPEED_X;
+    let ballSpeedY = START_SPEED_Y;
+    const ballSize = 10;
+
+    // 点が入ったあと、ボールが止まっている時間(60で約1秒)
+    const SERVE_WAIT = 30;
+    let serveWait = 0;
+
+    // 点数とラリー回数
+    let playerScore = 0;
+    let cpuScore = 0;
+    let rally = 0;
+
+    // 押されているキーを覚えておく
+    let upPressed = false;
+    let downPressed = false;
+    let leftPressed = false;
+    let rightPressed = false;
+
+    // ===== キー操作 =====
+    document.addEventListener("keydown", function (e) {
+      if (!audioCtx) audioCtx = new AudioContext();
+      // 矢印キーを押したら、キーボード操作に切り替える
+      if (e.key.startsWith("Arrow")) useMouse = false;
+      if (e.key === "ArrowUp") upPressed = true;
+      if (e.key === "ArrowDown") downPressed = true;
+      if (e.key === "ArrowLeft") leftPressed = true;
+      if (e.key === "ArrowRight") rightPressed = true;
+
+      // メニュー画面で 1・2・3 キーを押したら試合開始
+      if (gameState === "menu" && difficulties[e.key]) {
+        startGame(e.key);
+      }
+
+      // 勝敗画面で Enter キーを押したらメニューへ戻る
+      if (gameState === "gameover" && e.key === "Enter") {
+        gameState = "menu";
+      }
+    
+          // Pキーでポーズ・再開を切り替える
+      if (e.code === "KeyP") {
+        if (gameState === "playing") {
+          gameState = "paused";
+        } else if (gameState === "paused") {
+          gameState = "playing";
+        }
+      }
+    }); 
+    document.addEventListener("keyup", function (e) {
+      if (e.key === "ArrowUp") upPressed = false;
+      if (e.key === "ArrowDown") downPressed = false;
+      if (e.key === "ArrowLeft") leftPressed = false;
+      if (e.key === "ArrowRight") rightPressed = false;
+    });
+
+    // ===== マウス操作 =====
+    // マウスの位置を「目標」として覚えるだけ。実際に動かすのは update() の中
+    canvas.addEventListener("mousemove", function (e) {
+      if (gameState !== "playing") return;
+
+      const rect = canvas.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+
+      mouseTargetX = mouseX - paddleWidth / 2;
+      mouseTargetY = mouseY - paddleHeight / 2;
+      useMouse = true;
+    });
+
+    // ===== 動く量を最高速度までにおさえる =====
+    // 例: limit(30, 10) → 10、limit(-30, 10) → -10、limit(4, 10) → 4
+    function limit(value, max) {
+      if (value > max) return max;
+      if (value < -max) return -max;
+      return value;
+    }
+
+    // ===== 試合を始める =====
+    function startGame(level) {
+      cpuSpeed = difficulties[level].cpuSpeed;
+      difficultyName = difficulties[level].name;
+      playerScore = 0;
+      cpuScore = 0;
+      playerX = 20;
+      playerY = 160;
+      cpuY = 160;
+      resetBall(-1); // 最初はプレイヤー側へ
+      gameState = "playing";
+    }
+
+    // ===== ボールを真ん中に戻す(速さも最初に戻す) =====
+    // direction: 1 なら右向き、-1 なら左向きに再開
+    function resetBall(direction) {
+      ballX = 300;
+      ballY = 200;
+      ballSpeedX = START_SPEED_X * direction;
+      ballSpeedY = START_SPEED_Y * (Math.random() < 0.5 ? 1 : -1); // 上下はランダム
+      rally = 0;
+      serveWait = SERVE_WAIT; // しばらく止まってから動き出す
+    }
+
+    // ===== パドルに当たったときにボールを速くする =====
+    function speedUpBall() {
+      if (Math.abs(ballSpeedX) < MAX_SPEED_X) {
+        ballSpeedX *= SPEED_UP;
+        ballSpeedY *= SPEED_UP;
+      }
+      rally++;
+      playSound(440, 0.08);
+    }
+
+    // ===== 音を鳴らす =====
+    // frequency: 音の高さ(大きいほど高い) / duration: 鳴らす長さ(秒)
+    function playSound(frequency, duration) {
+      if (!audioCtx) return;
+      const osc = audioCtx.createOscillator(); // 音を作る
+      const gain = audioCtx.createGain();      // 音量を決める
+      osc.type = "square";
+      osc.frequency.value = frequency;
+      gain.gain.value = 0.1;
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);      // スピーカーにつなぐ
+      osc.start();
+      osc.stop(audioCtx.currentTime + duration);
+    }
+
+    // ===== 動きを計算する =====
+    function update() {
+      // プレイヤーのパドルを動かす(画面の外や、前に出すぎないようにする)
+      if (useMouse) {
+        // マウス:瞬間移動せず、最高速度でマウスの位置を追いかける
+        playerX += limit(mouseTargetX - playerX, MOUSE_MAX_SPEED);
+        playerY += limit(mouseTargetY - playerY, MOUSE_MAX_SPEED);
+      } else {
+        // キーボード
+        if (upPressed) playerY -= PLAYER_SPEED;
+        if (downPressed) playerY += PLAYER_SPEED;
+        if (leftPressed) playerX -= PLAYER_SPEED;
+        if (rightPressed) playerX += PLAYER_SPEED;
+      }
+
+      // 画面の外や、前に出すぎないように止める
+      if (playerX < 0) playerX = 0;
+      if (playerX > PLAYER_MAX_X) playerX = PLAYER_MAX_X;
+      if (playerY < 0) playerY = 0;
+      if (playerY > canvas.height - paddleHeight) playerY = canvas.height - paddleHeight;
+
+      // コンピューターのパドルを動かす
+      // ボールの向きが変わったら、少し遅れて反応する
+      const direction = Math.sign(ballSpeedX);
+      if (direction !== lastBallDirection) {
+        lastBallDirection = direction;
+        cpuThinkTimer = CPU_REACTION;
+      }
+
+      if (cpuThinkTimer > 0) {
+        cpuThinkTimer--;
+      } else {
+        if (ballSpeedX > 0) {
+          cpuTargetY = ballY;            // 向かってくる → ボールを追う
+        } else {
+          cpuTargetY = canvas.height / 2; // 離れていく → 真ん中に戻る
+        }
+      }
+
+      const cpuCenter = cpuY + paddleHeight / 2;
+      if (cpuCenter < cpuTargetY - 10) cpuY += cpuSpeed;
+      if (cpuCenter > cpuTargetY + 10) cpuY -= cpuSpeed;
+
+      // 待ち時間中はボールを動かさない(パドルは動かせる)
+      if (serveWait > 0) {
+        serveWait--;
+        return;
+      }
+
+      // ボールを動かす
+      ballX += ballSpeedX;
+      ballY += ballSpeedY;
+
+      // 上下の壁で跳ね返る
+      if (ballY < 0) {
+        ballY = 0;
+        ballSpeedY = Math.abs(ballSpeedY);
+        playSound(220, 0.05);
+      }
+      if (ballY > canvas.height - ballSize) {
+        ballY = canvas.height - ballSize;
+        ballSpeedY = -Math.abs(ballSpeedY);
+        playSound(220, 0.05);
+      }
+
+      // 左のパドルに当たったら跳ね返る(左へ向かっているときだけ判定)
+      // パドルは左右に動くので、横の位置は playerX を使う
+      if (ballSpeedX < 0 &&
+          ballX < playerX + paddleWidth && ballX > playerX - ballSize &&
+          ballY + ballSize > playerY &&
+          ballY < playerY + paddleHeight) {
+        ballSpeedX = -ballSpeedX;
+        speedUpBall();
+      }
+
+      // 右のパドルに当たったら跳ね返る(右へ向かっているときだけ判定)
+      const cpuX = canvas.width - 20 - paddleWidth;
+      if (ballSpeedX > 0 &&
+          ballX + ballSize > cpuX && ballX < cpuX + paddleWidth &&
+          ballY + ballSize > cpuY &&
+          ballY < cpuY + paddleHeight) {
+        ballSpeedX = -ballSpeedX;
+        speedUpBall();
+      }
+
+      // 左右の端を越えたら点が入る
+      if (ballX < 0) {
+        cpuScore++;
+        playSound(150, 0.3);
+        resetBall(1); // 点を取ったCPU側へ
+      }
+      if (ballX > canvas.width) {
+        playerScore++;
+        playSound(880, 0.3);
+        resetBall(-1); // 点を取ったプレイヤー側へ
+      }
+
+      // 5点以上取って、2点差がついたら試合終了(デュース)
+      const diff = Math.abs(playerScore - cpuScore);
+      if ((playerScore >= WIN_SCORE || cpuScore >= WIN_SCORE) && diff >= 2) {
+        gameState = "gameover";
+      }
+    }
+
+    // ===== 文字を真ん中に書くための便利な関数 =====
+    function drawCenterText(text, y, size) {
+      ctx.font = size + "px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(text, canvas.width / 2, y);
+    }
+
+    // ===== メニュー画面を描く =====
+    function drawMenu() {
+      ctx.fillStyle = "#fff";
+      drawCenterText(GAME_TITLE, 120, 48);
+      drawCenterText("難易度を選んでください", 190, 22);
+      drawCenterText("1: かんたん   2: ふつう   3: むずかしい 4: とてもむずかしい"  , 240, 18);
+      drawCenterText("↑↓←→キーかマウスで操作 / " + WIN_SCORE + "点先取・デュースあり", 320, 16);
+      drawCenterText("Pキーでポーズ", 345, 16);
+      drawCenterText(VERSION, 380, 12);
+    }
+
+    // ===== 試合中の画面を描く =====
+    function drawGame() {
+      ctx.fillStyle = "#fff";
+
+      // 真ん中の点線
+      for (let y = 0; y < canvas.height; y += 20) {
+        ctx.fillRect(canvas.width / 2 - 1, y, 2, 10);
+      }
+
+      // プレイヤーが前に出られる限界の線(うすい色)
+      ctx.fillStyle = "#333";
+      ctx.fillRect(PLAYER_MAX_X + paddleWidth, 0, 1, canvas.height);
+      ctx.fillStyle = "#fff";
+
+      // パドル
+      ctx.fillRect(playerX, playerY, paddleWidth, paddleHeight);
+      ctx.fillRect(canvas.width - 20 - paddleWidth, cpuY, paddleWidth, paddleHeight);
+
+      // ボール
+      ctx.fillRect(ballX, ballY, ballSize, ballSize);
+
+      // 点数
+      ctx.font = "32px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(playerScore, 240, 50);
+      ctx.fillText(cpuScore, 360, 50);
+
+      // デュースとアドバンテージの表示
+      if (playerScore >= WIN_SCORE - 1 && cpuScore >= WIN_SCORE - 1) {
+        ctx.font = "20px sans-serif";
+        if (playerScore === cpuScore) {
+          ctx.fillText("デュース", canvas.width / 2, 90);
+        } else if (playerScore > cpuScore) {
+          ctx.fillText("あなたのアドバンテージ", canvas.width / 2, 90);
+        } else {
+          ctx.fillText("CPUのアドバンテージ", canvas.width / 2, 90);
+        }
+      }
+
+      // 難易度とラリー回数
+      ctx.font = "14px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText("難易度: " + difficultyName, 10, 390);
+      ctx.textAlign = "right";
+      ctx.fillText("ラリー: " + rally, canvas.width - 10, 390);
+    }
+
+    // ===== 勝敗画面を描く =====
+    function drawGameOver() {
+      if (playerScore > cpuScore) {
+        ctx.fillStyle = "#ffd54f";
+        drawCenterText("あなたの勝ち!", 160, 48);
+      } else {
+        ctx.fillStyle = "#ef5350";
+        drawCenterText("CPUの勝ち…", 160, 48);
+      }
+      ctx.fillStyle = "#fff";
+      drawCenterText(playerScore + " - " + cpuScore + "(" + difficultyName + ")", 220, 28);
+      drawCenterText("Enterキーでメニューに戻る", 300, 20);
+    }
+        // ===== ポーズ画面を描く =====
+    function drawPause() {
+      ctx.fillStyle = "rgba(0, 0, 0, 0.6)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#fff";
+      drawCenterText("ポーズ中", 180, 40);
+      drawCenterText("Pキーで再開", 230, 20);
+    }
+    // ===== 画面に描く(今の画面に合わせて描き分ける) =====
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height); // 前の絵を消す
+      if (gameState === "menu") drawMenu();
+      if (gameState === "playing") drawGame();
+      if (gameState === "gameover") drawGameOver();
+            if (gameState === "paused") {
+        drawGame();
+        drawPause();
+      }
+    }
+
+    // ===== ゲームループ:1秒に約60回くり返す =====
+    function gameLoop() {
+      if (gameState === "playing") update(); // 試合中だけ動きを計算する
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+
+    gameLoop();
+  </script>
+</body>
+</html>
