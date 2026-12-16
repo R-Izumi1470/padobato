@@ -15,7 +15,7 @@
   <script>
     // ===== ゲームの名前(ここを変えるとメニューとタブの名前が変わる) =====
     const GAME_TITLE = "パドバト";
-    const VERSION = "ver 2.0";
+    const VERSION = "ver 2.1";
     document.title = GAME_TITLE;
 
     // ===== 準備 =====
@@ -52,6 +52,11 @@
     let playerY = 160;
     let cpuY = 160;
     const PLAYER_MAX_X = 200;  // プレイヤーが前に出られる限界
+    const PLAYER_SPEED = 6;      // キーボードで動く速さ
+    const MOUSE_MAX_SPEED = 10;  // マウスで動くときの最高速度(速すぎると貫通する)
+    let useMouse = false;        // 今マウスで操作しているか
+    let mouseTargetX = 20;       // マウスがある位置(パドルが目指す場所)
+    let mouseTargetY = 160;
 
     // ボールの位置と速さ
     const START_SPEED_X = 4;   // 最初の横の速さ
@@ -82,6 +87,8 @@
     // ===== キー操作 =====
     document.addEventListener("keydown", function (e) {
       if (!audioCtx) audioCtx = new AudioContext();
+      // 矢印キーを押したら、キーボード操作に切り替える
+      if (e.key.startsWith("Arrow")) useMouse = false;
       if (e.key === "ArrowUp") upPressed = true;
       if (e.key === "ArrowDown") downPressed = true;
       if (e.key === "ArrowLeft") leftPressed = true;
@@ -112,6 +119,28 @@
       if (e.key === "ArrowLeft") leftPressed = false;
       if (e.key === "ArrowRight") rightPressed = false;
     });
+
+    // ===== マウス操作 =====
+    // マウスの位置を「目標」として覚えるだけ。実際に動かすのは update() の中
+    canvas.addEventListener("mousemove", function (e) {
+      if (gameState !== "playing") return;
+
+      const rect = canvas.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+
+      mouseTargetX = mouseX - paddleWidth / 2;
+      mouseTargetY = mouseY - paddleHeight / 2;
+      useMouse = true;
+    });
+
+    // ===== 動く量を最高速度までにおさえる =====
+    // 例: limit(30, 10) → 10、limit(-30, 10) → -10、limit(4, 10) → 4
+    function limit(value, max) {
+      if (value > max) return max;
+      if (value < -max) return -max;
+      return value;
+    }
 
     // ===== 試合を始める =====
     function startGame(level) {
@@ -165,10 +194,23 @@
     // ===== 動きを計算する =====
     function update() {
       // プレイヤーのパドルを動かす(画面の外や、前に出すぎないようにする)
-      if (upPressed && playerY > 0) playerY -= 6;
-      if (downPressed && playerY < canvas.height - paddleHeight) playerY += 6;
-      if (leftPressed && playerX > 0) playerX -= 6;
-      if (rightPressed && playerX < PLAYER_MAX_X) playerX += 6;
+      if (useMouse) {
+        // マウス:瞬間移動せず、最高速度でマウスの位置を追いかける
+        playerX += limit(mouseTargetX - playerX, MOUSE_MAX_SPEED);
+        playerY += limit(mouseTargetY - playerY, MOUSE_MAX_SPEED);
+      } else {
+        // キーボード
+        if (upPressed) playerY -= PLAYER_SPEED;
+        if (downPressed) playerY += PLAYER_SPEED;
+        if (leftPressed) playerX -= PLAYER_SPEED;
+        if (rightPressed) playerX += PLAYER_SPEED;
+      }
+
+      // 画面の外や、前に出すぎないように止める
+      if (playerX < 0) playerX = 0;
+      if (playerX > PLAYER_MAX_X) playerX = PLAYER_MAX_X;
+      if (playerY < 0) playerY = 0;
+      if (playerY > canvas.height - paddleHeight) playerY = canvas.height - paddleHeight;
 
       // コンピューターのパドルを動かす
       // ボールの向きが変わったら、少し遅れて反応する
@@ -266,7 +308,8 @@
       drawCenterText(GAME_TITLE, 120, 48);
       drawCenterText("難易度を選んでください", 190, 22);
       drawCenterText("1: かんたん   2: ふつう   3: むずかしい 4: とてもむずかしい"  , 240, 18);
-      drawCenterText("↑↓←→キーでパドルを操作 / " + WIN_SCORE + "点先取・デュースあり", 320, 16);
+      drawCenterText("↑↓←→キーかマウスで操作 / " + WIN_SCORE + "点先取・デュースあり", 320, 16);
+      drawCenterText("Pキーでポーズ", 345, 16);
       drawCenterText(VERSION, 380, 12);
     }
 
